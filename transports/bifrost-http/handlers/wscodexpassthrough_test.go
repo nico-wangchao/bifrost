@@ -837,6 +837,29 @@ func TestCodexWebSocketAdmitsAValidVirtualKeyWhenAuthIsEnforced(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 }
 
+// TestCodexWebSocketRelaysAVirtualKeyTurnWithoutAPolicy: the Codex relay dials chatgpt.com
+// directly with the caller's own ChatGPT token, and each turn is a fixed-host passthrough of the
+// responses route. A virtual-key caller on an OpenAI provider with no passthrough policy keeps
+// both: the handshake is dialed and the turn reaches chatgpt.com and the pipeline.
+func TestCodexWebSocketRelaysAVirtualKeyTurnWithoutAPolicy(t *testing.T) {
+	f := codexGovernedFixture(t, true, false)
+	headers := codexHeaders()
+	headers.Set("x-bf-vk", "sk-bf-codex-a")
+	app, _ := f.dial(t, headers)
+	chatgpt := f.upstream.accept(t)
+	assert.Equal(t, "Bearer "+codexTestToken, f.upstream.seenHandshake().Get("Authorization"))
+
+	sendCodexFrame(t, app, codexCreateFrame)
+	assert.Equal(t, codexCreateFrame, readCodexFrame(t, chatgpt), "the turn reaches chatgpt.com")
+	for _, event := range []string{codexCreatedEvent, codexCompletedEvent} {
+		sendCodexFrame(t, chatgpt, event)
+		assert.Equal(t, event, readCodexFrame(t, app))
+	}
+	finals := f.recorder.awaitFinals(t, 1)
+	require.Len(t, finals, 1)
+	assert.Equal(t, http.StatusOK, finals[0].status, "the turn is not refused by the provider's passthrough default")
+}
+
 // TestCodexWebSocketCallerLimitKeysOnTheResolvedVirtualKey: each virtual key governance resolves
 // has its own share, while sockets whose virtual key resolved to nothing share the peer address's
 // one, even when a direct key admitted them.

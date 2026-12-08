@@ -2,6 +2,29 @@
 
 ## 🔒 Security
 
+- **Passthrough default for virtual keys (breaking)** - A built-in provider with no passthrough policy now forwards only its inference routes to a caller with a virtual key: model calls (chat, completions, Responses, Messages, embeddings, audio, images, video generation, Gemini and Vertex model calls), the model list, and the routes that continue a run: Responses reads, cancels and deletes, Interactions reads, cancels and deletes, video reads and remixes, and Veo operation polls. Video deletion is refused. Interactions carry no virtual-key ownership, so their continuation routes are open to any virtual key that knows the id. Management routes (files, uploads, fine-tuning, batches, vector stores, assistants, cached contents, voices, organization and account routes), any route Bifrost cannot classify, and a request that carries a method override header (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) are refused with `403 passthrough_route_not_allowed`. Callers without a virtual key and custom providers are unchanged. Requests sent on the caller's own credential (an Anthropic OAuth token, or a ChatGPT sign-in token on the two Codex routes) use no operator key and are unaffected. Bedrock and SageMaker already forward only runtime operations and are unaffected. Explicit policies change in one way: a request that names its own upstream host is now governed by the policy like any other; only the ChatGPT Codex routes sent on the caller's ChatGPT token stay outside it.
+  <Warning>
+  If virtual keys use management routes through passthrough, give the provider an explicit policy before upgrading. An explicit policy governs every caller, so list the inference routes too, or allow everything with `/**`:
+
+  ```json
+  {
+    "providers": {
+      "openai": {
+        "passthrough": {
+          "allowed_routes": [
+            { "methods": ["POST"], "path": "/v1/chat/completions" },
+            { "methods": ["POST"], "path": "/v1/responses" },
+            { "path": "/v1/files/**" },
+            { "path": "/v1/batches/**" }
+          ]
+        }
+      }
+    }
+  }
+  ```
+
+  An allowed route still passes governance's object ownership checks: listing files or reading another key's batch stays refused to a virtual key whatever the policy lists. During a rolling upgrade, nodes on the previous version keep forwarding every route to virtual keys until they are upgraded, so set the explicit policy before the first node upgrades, or upgrade every node before relying on the default.
+  </Warning>
 - **Go 1.27.4** - Security release with fixes to `net/http` (a possible HTTP server crash, CVE-2026-97054), cgo, the go command, the compiler and the linker. Bifrost now builds with Go 1.27.4, and the Docker images (`Dockerfile`, `Dockerfile.local`, `Dockerfile.redhat`) move to `golang:1.27.4-alpine3.24`. Custom Go plugins must be rebuilt with Go 1.27.4 to load.
 - **Dependency security updates** - `golang.org/x/net` 0.62.0 (CVE-2026-78661 excessive resource use parsing HTML, CVE-2026-97045 incorrect HTML rendering), `github.com/klauspost/compress` 1.20.3 (CVE-2026-116591 crash processing compressed data) and `github.com/andybalholm/brotli` 1.2.8 (CVE-2026-111497 excessive memory use decompressing data).
 

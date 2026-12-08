@@ -16,6 +16,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net"
+	"net/http"
 	"net/textproto"
 	"os"
 	"reflect"
@@ -28,11 +29,14 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/fasthttp/router"
+	"github.com/fasthttp/websocket"
 	"github.com/klauspost/compress/zstd"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -7236,6 +7240,716 @@ func BenchmarkRefuseCrossOriginOnOpenInference(b *testing.B) {
 				if ctx.Response.StatusCode() == fasthttp.StatusForbidden {
 					b.Fatalf("%s was refused: %s", tc.name, ctx.Response.Body())
 				}
+			}
+		})
+	}
+}
+
+// cookieOriginSessionStore answers the session lookups the dashboard cookie paths make: the
+// token "admin-session" is a live session, every other token is unknown. DeleteSession
+// records the token it was asked to drop, so a logout that should be refused can be shown to
+// leave the session alone. The embedded interface makes any other store access fail loudly.
+type cookieOriginSessionStore struct {
+	configstore.ConfigStore
+	deleted []string
+}
+
+// GetSession returns a live session for "admin-session" and nothing for any other token.
+func (s *cookieOriginSessionStore) GetSession(_ context.Context, token string) (*tables.SessionsTable, error) {
+	if token == "admin-session" {
+		return &tables.SessionsTable{Token: token, ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
+	return nil, nil
+}
+
+// DeleteSession records the token so tests can assert whether a logout ran.
+func (s *cookieOriginSessionStore) DeleteSession(_ context.Context, token string) error {
+	s.deleted = append(s.deleted, token)
+	return nil
+}
+
+// cookieOriginCase is one row of the browser-origin decision table for requests whose
+// authority comes from a session cookie. host overrides the default gateway Host header.
+// wantUnsafe is the expected answer for a state-changing request (POST); wantUpgrade is the
+// expected answer for a cookie-backed GET WebSocket upgrade.
+type cookieOriginCase struct {
+	name        string
+	host        string
+	origin      string
+	fetchSite   string
+	wantUnsafe  bool
+	wantUpgrade bool
+}
+
+// cookieOriginGatewayHost is the Host the gateway is reached at in the decision-table cases.
+const cookieOriginGatewayHost = "bifrost.corp.example:8080"
+
+// cookieOriginAllowedOrigins is client_config.allowed_origins in the decision-table cases:
+// the bare "*" default must not count as naming an origin; the console origin is listed exactly.
+var cookieOriginAllowedOrigins = []string{"*", "https://console.corp.example"}
+
+// cookieOriginCases is the decision table from the design (Origin, Sec-Fetch-Site -> result).
+// A row with wantUnsafe false is a request a page on another origin can forge; today the
+// cookie lets it through, so those rows fail until the browser-origin check lands.
+var cookieOriginCases = []cookieOriginCase{
+	{name: "Origin null", origin: "null", wantUnsafe: false, wantUpgrade: false},
+	{name: "Origin null with same-origin fetch metadata", origin: "null", fetchSite: "same-origin", wantUnsafe: false, wantUpgrade: false},
+	{name: "Vite dev proxy (changeOrigin rewrites Host to the target, forwards the page Origin; the page and the call share localhost:3000, so Sec-Fetch-Site same-origin)", host: "localhost:8080", origin: "http://localhost:3000", fetchSite: "same-origin", wantUnsafe: true, wantUpgrade: true},
+	{name: "Sec-Fetch-Site same-origin without Origin", fetchSite: "same-origin", wantUnsafe: true, wantUpgrade: true},
+	{name: "own origin", origin: "http://bifrost.corp.example:8080", wantUnsafe: true, wantUpgrade: true},
+	{name: "own origin with same-site fetch metadata", origin: "http://bifrost.corp.example:8080", fetchSite: "same-site", wantUnsafe: true, wantUpgrade: true},
+	{name: "explicitly allowed origin (exact)", origin: "https://console.corp.example", fetchSite: "cross-site", wantUnsafe: true, wantUpgrade: true},
+	{name: "direct call from another localhost port (a page on localhost:5173 calling localhost:8080 is same-site, not same-origin)", host: "localhost:8080", origin: "http://localhost:5173", fetchSite: "same-site", wantUnsafe: false, wantUpgrade: false},
+	{name: "sibling subdomain", origin: "http://wiki.corp.example:8080", fetchSite: "same-site", wantUnsafe: false, wantUpgrade: false},
+	{name: "origin covered only by the bare wildcard", origin: "https://evil.example", fetchSite: "cross-site", wantUnsafe: false, wantUpgrade: false},
+	{name: "no Origin and no fetch metadata (non-browser client)", wantUnsafe: true, wantUpgrade: true},
+	{name: "no Origin, Sec-Fetch-Site same-site", fetchSite: "same-site", wantUnsafe: false, wantUpgrade: false},
+	{name: "no Origin, Sec-Fetch-Site cross-site", fetchSite: "cross-site", wantUnsafe: false, wantUpgrade: false},
+	{name: "no Origin, unrecognized Sec-Fetch-Site", fetchSite: "bogus", wantUnsafe: false, wantUpgrade: false},
+	{name: "no Origin, Sec-Fetch-Site none", fetchSite: "none", wantUnsafe: false, wantUpgrade: true},
+}
+
+// apply writes the row's Host, Origin and Sec-Fetch-Site onto ctx.
+func (tc cookieOriginCase) apply(ctx *fasthttp.RequestCtx) {
+	host := tc.host
+	if host == "" {
+		host = cookieOriginGatewayHost
+	}
+	ctx.Request.Header.SetHost(host)
+	if tc.origin != "" {
+		ctx.Request.Header.Set("Origin", tc.origin)
+	}
+	if tc.fetchSite != "" {
+		ctx.Request.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+	}
+}
+
+// newCookieOriginAuthMiddleware returns an AuthMiddleware with dashboard auth enabled, the
+// session store above and cookieOriginAllowedOrigins.
+func newCookieOriginAuthMiddleware(store *cookieOriginSessionStore) *AuthMiddleware {
+	SetLogger(&mockLogger{})
+	am := &AuthMiddleware{store: store}
+	am.UpdateAuthConfig(&configstore.AuthConfig{
+		AdminUserName: schemas.NewSecretVar("admin"),
+		AdminPassword: schemas.NewSecretVar("hashedpassword"),
+		IsEnabled:     true,
+	})
+	am.UpdateAllowedOrigins(cookieOriginAllowedOrigins)
+	return am
+}
+
+// assertCookieOriginDecision checks a middleware decision against the expected answer: an
+// allowed request reaches the handler, a refused one gets 403 and never reaches it.
+func assertCookieOriginDecision(t *testing.T, ctx *fasthttp.RequestCtx, reached, want bool) {
+	t.Helper()
+	status := ctx.Response.StatusCode()
+	if want {
+		if !reached {
+			t.Fatalf("same-origin or non-browser request was refused: status %d, body %s", status, ctx.Response.Body())
+		}
+		return
+	}
+	if reached {
+		t.Fatalf("cross-site request reached the handler with the session cookie as its credential (status %d); want 403 before the handler", status)
+	}
+	if status != fasthttp.StatusForbidden {
+		t.Fatalf("cross-site request: status %d, want 403 (body %s)", status, ctx.Response.Body())
+	}
+}
+
+// TestAuthMiddleware_CookieSessionBrowserOrigin_APIWrite runs the decision table through the
+// AuthMiddleware cookie branch on every unsafe method the dashboard writes with: POST
+// /api/mcp/client (the route a forged page uses to register a stdio MCP client), POST
+// /api/session/ws-ticket (trades the cookie for a WebSocket ticket), PUT /api/config, DELETE of a
+// virtual key, PATCH, and the OAuth consent submit (PUT /api/oauth2/consent/flows/{id}), which a
+// dashboard session authorizes for session-mode consent.
+func TestAuthMiddleware_CookieSessionBrowserOrigin_APIWrite(t *testing.T) {
+	for _, route := range []struct{ method, path string }{
+		{fasthttp.MethodPost, "/api/mcp/client"},
+		{fasthttp.MethodPost, "/api/session/ws-ticket"},
+		{fasthttp.MethodPut, "/api/config"},
+		{fasthttp.MethodDelete, "/api/governance/virtual-keys/vk-1"},
+		{fasthttp.MethodPatch, "/api/providers/openai"},
+		{fasthttp.MethodPut, "/api/oauth2/consent/flows/flow-1"},
+	} {
+		path := route.path
+		if route.method != fasthttp.MethodPost {
+			path = route.method + " " + route.path
+		}
+		for _, tc := range cookieOriginCases {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.Header.SetMethod(route.method)
+				ctx.Request.SetRequestURI(route.path)
+				ctx.Request.Header.SetCookie("token", "admin-session")
+				tc.apply(ctx)
+				reached := false
+				am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+				assertCookieOriginDecision(t, ctx, reached, tc.wantUnsafe)
+			})
+		}
+	}
+}
+
+// TestAuthMiddleware_CookieSessionBrowserOrigin_Unaffected pins the requests the check must
+// leave alone because something other than the session cookie is their credential: a Bearer
+// session with an incidental cookie, Basic admin credentials, a request an earlier middleware
+// already authenticated with an API key, the legacy ?token= WebSocket upgrade, and the setup
+// token header. It also pins a cookie GET read and a request with no credential at all. Each
+// passes before the check existed and must keep passing.
+func TestAuthMiddleware_CookieSessionBrowserOrigin_Unaffected(t *testing.T) {
+	passwordHash, err := encrypt.Hash("password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, method, uri string
+		origin            string
+		cookie, bearer    bool
+		upgrade           bool
+		setup             func(am *AuthMiddleware, ctx *fasthttp.RequestCtx)
+		setupLock         bool
+		wantReached       bool
+		wantStatus        int
+	}{
+		{name: "Bearer session with incidental cookie, cross-site POST", method: fasthttp.MethodPost, uri: "/api/mcp/client", cookie: true, bearer: true, wantReached: true},
+		{name: "Bearer session without cookie, cross-site POST", method: fasthttp.MethodPost, uri: "/api/mcp/client", bearer: true, wantReached: true},
+		{name: "cookie session, cross-site GET read", method: fasthttp.MethodGet, uri: "/api/mcp/clients", cookie: true, wantReached: true},
+		{name: "no credential, cross-site POST stays 401", method: fasthttp.MethodPost, uri: "/api/mcp/client", wantStatus: fasthttp.StatusUnauthorized},
+		{name: "Basic admin credentials with incidental cookie, cross-site POST", method: fasthttp.MethodPost, uri: "/api/mcp/client", cookie: true, wantReached: true,
+			setup: func(am *AuthMiddleware, ctx *fasthttp.RequestCtx) {
+				am.UpdateAuthConfig(&configstore.AuthConfig{AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar(passwordHash), IsEnabled: true})
+				ctx.Request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:password")))
+			}},
+		{name: "API key authenticated upstream with incidental cookie, cross-site POST", method: fasthttp.MethodPost, uri: "/api/mcp/client", cookie: true, wantReached: true,
+			setup: func(_ *AuthMiddleware, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue(schemas.IsAPIKeyAuthContextKey, true)
+			}},
+		{name: "legacy ?token= WebSocket upgrade with incidental cookie, cross-site", method: fasthttp.MethodGet, uri: "/ws?token=admin-session", cookie: true, upgrade: true, wantReached: true},
+		{name: "setup token header with a setup session cookie, another localhost port", method: fasthttp.MethodPost, uri: "/api/providers", origin: "http://localhost:5173", setupLock: true, wantReached: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+			origin := tc.origin
+			if origin == "" {
+				origin = "https://evil.example"
+			}
+			ctx.Request.Header.Set("Origin", origin)
+			ctx.Request.Header.Set("Sec-Fetch-Site", "cross-site")
+			if tc.cookie {
+				ctx.Request.Header.SetCookie("token", "admin-session")
+			}
+			if tc.bearer {
+				ctx.Request.Header.Set("Authorization", "Bearer admin-session")
+			}
+			if tc.upgrade {
+				ctx.Request.Header.Set("Upgrade", "websocket")
+				ctx.Request.Header.Set("Connection", "Upgrade")
+			}
+			if tc.setup != nil {
+				tc.setup(am, ctx)
+			}
+			reached := false
+			if tc.setupLock {
+				am = newSetupLockedAuthMiddleware("s3cret", nil)
+				am.UpdateAllowedOrigins(cookieOriginAllowedOrigins)
+				cookie, _, err := am.IssueSetupSession(time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx.Request.Header.SetCookie(SetupSessionCookie, cookie)
+				ctx.Request.Header.Set(SetupTokenHeader, "s3cret")
+				reached = runOSSAPIChain(am, ctx)
+			} else {
+				am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+			}
+			if reached != tc.wantReached {
+				t.Fatalf("handler reached = %v, want %v (status %d, body %s)", reached, tc.wantReached, ctx.Response.StatusCode(), ctx.Response.Body())
+			}
+			if !tc.wantReached && ctx.Response.StatusCode() != tc.wantStatus {
+				t.Fatalf("status %d, want %d", ctx.Response.StatusCode(), tc.wantStatus)
+			}
+		})
+	}
+}
+
+// TestAuthMiddleware_CookieSessionBrowserOrigin_WebSocketUpgrade runs the decision table
+// through the dashboard WebSocket branch, where the session cookie authenticates a GET
+// upgrade to /ws. A ticket or ?token= upgrade carries its own credential and is not a row here.
+func TestAuthMiddleware_CookieSessionBrowserOrigin_WebSocketUpgrade(t *testing.T) {
+	for _, tc := range cookieOriginCases {
+		t.Run(tc.name, func(t *testing.T) {
+			am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/ws")
+			ctx.Request.Header.Set("Upgrade", "websocket")
+			ctx.Request.Header.Set("Connection", "Upgrade")
+			ctx.Request.Header.SetCookie("token", "admin-session")
+			tc.apply(ctx)
+			reached := false
+			am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+			assertCookieOriginDecision(t, ctx, reached, tc.wantUpgrade)
+		})
+	}
+}
+
+// TestAuthMiddleware_CookieSessionBrowserOrigin_SetupSession runs the decision table through
+// the setup-lock gate, where the setup session cookie stands in for the setup token while
+// dashboard auth is not active, on a state-changing route and on a WebSocket upgrade.
+func TestAuthMiddleware_CookieSessionBrowserOrigin_SetupSession(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, upgrade := range []bool{false, true} {
+		for _, tc := range cookieOriginCases {
+			name := "POST /api/providers/" + tc.name
+			if upgrade {
+				name = "GET /ws upgrade/" + tc.name
+			}
+			t.Run(name, func(t *testing.T) {
+				am := newSetupLockedAuthMiddleware("s3cret", nil)
+				am.UpdateAllowedOrigins(cookieOriginAllowedOrigins)
+				cookie, _, err := am.IssueSetupSession(time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := &fasthttp.RequestCtx{}
+				if upgrade {
+					ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+					ctx.Request.SetRequestURI("/ws")
+					ctx.Request.Header.Set("Upgrade", "websocket")
+					ctx.Request.Header.Set("Connection", "Upgrade")
+				} else {
+					ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+					ctx.Request.SetRequestURI("/api/providers")
+				}
+				ctx.Request.Header.SetCookie(SetupSessionCookie, cookie)
+				tc.apply(ctx)
+				want := tc.wantUnsafe
+				if upgrade {
+					want = tc.wantUpgrade
+				}
+				assertCookieOriginDecision(t, ctx, runOSSAPIChain(am, ctx), want)
+			})
+		}
+	}
+}
+
+// TestSessionLogout_CookieSessionBrowserOrigin runs the decision table through POST
+// /api/session/logout, a whitelisted route whose handler reads the session cookie itself and
+// deletes that session. A refused logout answers 403 and leaves the session in place.
+func TestSessionLogout_CookieSessionBrowserOrigin(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, tc := range cookieOriginCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &cookieOriginSessionStore{}
+			h := &SessionHandler{configStore: store, live: livestoretest.WithClientSettings(t, configstore.ClientConfig{AllowedOrigins: cookieOriginAllowedOrigins})}
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/api/session/logout")
+			ctx.Request.Header.SetCookie("token", "admin-session")
+			tc.apply(ctx)
+			h.logout(ctx)
+			deleted := slices.Contains(store.deleted, "admin-session")
+			if tc.wantUnsafe {
+				if ctx.Response.StatusCode() != fasthttp.StatusOK || !deleted {
+					t.Fatalf("same-origin logout: status %d, session deleted %v; want 200 and deleted (body %s)", ctx.Response.StatusCode(), deleted, ctx.Response.Body())
+				}
+				return
+			}
+			if deleted {
+				t.Fatalf("cross-site logout deleted the cookie's session (status %d); want 403 and the session kept", ctx.Response.StatusCode())
+			}
+			if ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+				t.Fatalf("cross-site logout: status %d, want 403", ctx.Response.StatusCode())
+			}
+		})
+	}
+
+	// A logout with the token in the Authorization header carries its own credential; an
+	// incidental cookie and a cross-site Origin do not change it.
+	t.Run("Bearer logout with incidental cookie, cross-site", func(t *testing.T) {
+		store := &cookieOriginSessionStore{}
+		h := &SessionHandler{configStore: store, live: livestoretest.WithClientSettings(t, configstore.ClientConfig{AllowedOrigins: cookieOriginAllowedOrigins})}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/api/session/logout")
+		ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+		ctx.Request.Header.Set("Authorization", "Bearer admin-session")
+		ctx.Request.Header.SetCookie("token", "admin-session")
+		ctx.Request.Header.Set("Origin", "https://evil.example")
+		ctx.Request.Header.Set("Sec-Fetch-Site", "cross-site")
+		h.logout(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusOK || !slices.Contains(store.deleted, "admin-session") {
+			t.Fatalf("Bearer logout: status %d, deleted %v; want 200 and deleted", ctx.Response.StatusCode(), store.deleted)
+		}
+	})
+
+	// Logout is idempotent: with no session cookie and no Authorization header there is no
+	// session to end, so the handler only clears cookies and answers 200, whoever sent it.
+	t.Run("logout with no session cookie, cross-site", func(t *testing.T) {
+		store := &cookieOriginSessionStore{}
+		h := &SessionHandler{configStore: store, live: livestoretest.WithClientSettings(t, configstore.ClientConfig{AllowedOrigins: cookieOriginAllowedOrigins})}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/api/session/logout")
+		ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+		ctx.Request.Header.Set("Origin", "https://evil.example")
+		ctx.Request.Header.Set("Sec-Fetch-Site", "cross-site")
+		h.logout(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusOK || len(store.deleted) != 0 {
+			t.Fatalf("cookie-less logout: status %d, deleted %v; want 200 and nothing deleted (body %s)", ctx.Response.StatusCode(), store.deleted, ctx.Response.Body())
+		}
+		set := 0
+		ctx.Response.Header.VisitAllCookie(func(_, _ []byte) { set++ })
+		if set != 0 {
+			t.Fatalf("cookie-less logout set %d cookies; want none (nothing to expire)", set)
+		}
+	})
+
+	// The setup session cookie is a browser credential too: a logout that carries only it is
+	// checked the same way, and a refused one leaves the cookie alone.
+	setupLogout := func(t *testing.T, origin, site string) *fasthttp.RequestCtx {
+		t.Helper()
+		store := &cookieOriginSessionStore{}
+		h := &SessionHandler{configStore: store, live: livestoretest.WithClientSettings(t, configstore.ClientConfig{AllowedOrigins: cookieOriginAllowedOrigins})}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/api/session/logout")
+		ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+		ctx.Request.Header.SetCookie(SetupSessionCookie, "v1.123.abc.sig")
+		ctx.Request.Header.Set("Origin", origin)
+		ctx.Request.Header.Set("Sec-Fetch-Site", site)
+		h.logout(ctx)
+		return ctx
+	}
+	expiresSetupCookie := func(ctx *fasthttp.RequestCtx) bool {
+		found := false
+		ctx.Response.Header.VisitAllCookie(func(key, _ []byte) {
+			if string(key) == SetupSessionCookie {
+				found = true
+			}
+		})
+		return found
+	}
+	t.Run("setup-cookie logout, cross-site, is refused and keeps the cookie", func(t *testing.T) {
+		ctx := setupLogout(t, "https://evil.example", "cross-site")
+		if ctx.Response.StatusCode() != fasthttp.StatusForbidden || expiresSetupCookie(ctx) {
+			t.Fatalf("cross-site setup logout: status %d, setup cookie expired %v; want 403 and the cookie kept", ctx.Response.StatusCode(), expiresSetupCookie(ctx))
+		}
+	})
+	t.Run("setup-cookie logout, same-origin, expires the cookie", func(t *testing.T) {
+		ctx := setupLogout(t, "http://"+cookieOriginGatewayHost, "same-origin")
+		if ctx.Response.StatusCode() != fasthttp.StatusOK || !expiresSetupCookie(ctx) {
+			t.Fatalf("same-origin setup logout: status %d, setup cookie expired %v; want 200 and the cookie expired", ctx.Response.StatusCode(), expiresSetupCookie(ctx))
+		}
+	})
+}
+
+// TestPerUserCallbackRedirect_CookieSessionCrossSiteNavigation pins the MCP OAuth callback:
+// the upstream authorization server redirects the browser back with a cross-site top-level
+// GET, and the session cookie only picks the admin landing page over the public one. That is
+// a safe-method navigation, outside the unsafe-method check, and must keep working.
+func TestPerUserCallbackRedirect_CookieSessionCrossSiteNavigation(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &cookieOriginSessionStore{}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+	ctx.Request.SetRequestURI("/api/oauth/callback?code=x&state=y")
+	ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+	ctx.Request.Header.Set("Sec-Fetch-Site", "cross-site")
+	ctx.Request.Header.SetCookie("token", "admin-session")
+	got := perUserCallbackRedirect(ctx, store, "", true, "", "client-1")
+	if !strings.HasSuffix(got, "/workspace/mcp-sessions?completed=1") {
+		t.Fatalf("admin landing after a cross-site OAuth callback = %q, want the sessions list", got)
+	}
+}
+
+// TestDashboardWebSocket_CookieSessionBrowserOrigin_RealUpgrade dials the real /ws route
+// behind APIMiddleware over TCP with the session cookie. The upgrader trusts every localhost
+// origin, so a page on another localhost port completes the handshake today; the own-origin
+// control must keep upgrading.
+func TestDashboardWebSocket_CookieSessionBrowserOrigin_RealUpgrade(t *testing.T) {
+	SetLogger(&mockLogger{})
+	am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h, err := NewWebSocketHandler(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := router.New()
+	h.RegisterRoutes(r, am.APIMiddleware())
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	h.StartHeartbeat()
+	srv := &fasthttp.Server{Handler: r.Handler}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		h.Stop()
+		_ = srv.Shutdown()
+	}()
+	addr := ln.Addr().String()
+
+	dial := func(origin string) (int, error) {
+		header := http.Header{}
+		header.Set("Origin", origin)
+		header.Set("Cookie", "token=admin-session")
+		conn, resp, err := websocket.DefaultDialer.Dial("ws://"+addr+"/ws", header)
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+			_ = resp.Body.Close()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return status, err
+	}
+
+	t.Run("own origin upgrades", func(t *testing.T) {
+		status, err := dial("http://" + addr)
+		if err != nil || status != http.StatusSwitchingProtocols {
+			t.Fatalf("own-origin upgrade: status %d, err %v; want 101", status, err)
+		}
+	})
+	t.Run("other localhost port is refused", func(t *testing.T) {
+		status, err := dial("http://localhost:5173")
+		if err == nil || status != http.StatusForbidden {
+			t.Fatalf("upgrade from another localhost origin: status %d, err %v; want a refused handshake with 403", status, err)
+		}
+	})
+}
+
+// BenchmarkIsCookieSessionCrossSite measures the browser-origin decision for cookie-authenticated
+// requests on its common paths: a same-origin dashboard write (Sec-Fetch-Site), a write carrying
+// the gateway's own Origin (short and long Host), a cross-site write that is refused, and a safe
+// read the decision returns early on. BenchmarkAPIMiddleware_CookieOriginCheck measures a request
+// authenticated by a header, which never reaches the decision.
+func BenchmarkIsCookieSessionCrossSite(b *testing.B) {
+	cases := []struct {
+		name, method, host, origin, fetchSite string
+		want                                  bool
+	}{
+		{name: "allow_same_origin_fetch_metadata", method: fasthttp.MethodPost, fetchSite: "same-origin"},
+		{name: "allow_own_origin", method: fasthttp.MethodPost, origin: "http://bifrost.corp.example:8080"},
+		{name: "refuse_cross_site", method: fasthttp.MethodPost, origin: "https://evil.example", fetchSite: "cross-site", want: true},
+		{name: "allow_own_origin_long_host", method: fasthttp.MethodPost, host: "bifrost-gateway.internal.corp.example.com:8443", origin: "http://bifrost-gateway.internal.corp.example.com:8443"},
+		{name: "safe_read_returns_early", method: fasthttp.MethodGet, origin: "https://evil.example", fetchSite: "cross-site"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI("/api/mcp/client")
+			host := tc.host
+			if host == "" {
+				host = cookieOriginGatewayHost
+			}
+			ctx.Request.Header.SetHost(host)
+			if tc.origin != "" {
+				ctx.Request.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				ctx.Request.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := isCookieSessionCrossSite(ctx, cookieOriginAllowedOrigins); got != tc.want {
+					b.Fatalf("%s: refused = %v, want %v", tc.name, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// TestIsCookieSessionCrossSite_AllocatesNothingForLongHosts pins the zero-allocation claim for
+// hosts and origins longer than Go's 32-byte stack buffer for string conversions.
+func TestIsCookieSessionCrossSite_AllocatesNothingForLongHosts(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/api/mcp/client")
+	ctx.Request.Header.SetHost("bifrost-gateway.internal.corp.example.com:8443")
+	ctx.Request.Header.Set("Origin", "http://bifrost-gateway.internal.corp.example.com:8443")
+	if isCookieSessionCrossSite(ctx, cookieOriginAllowedOrigins) {
+		t.Fatal("own origin with a long host was refused")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { isCookieSessionCrossSite(ctx, cookieOriginAllowedOrigins) }); allocs != 0 {
+		t.Fatalf("own-origin decision with a long host allocated %v times per call, want 0", allocs)
+	}
+}
+
+// BenchmarkAPIMiddleware_CookieOriginCheck runs a state-changing request through APIMiddleware
+// two ways: authenticated by a Bearer session header (the origin check is never called) and by
+// the session cookie from the gateway's own origin (the check runs and allows it). The gap
+// between them is the check's cost on the real path.
+func BenchmarkAPIMiddleware_CookieOriginCheck(b *testing.B) {
+	SetLogger(&mockLogger{})
+	for _, tc := range []struct {
+		name   string
+		bearer bool
+	}{
+		{name: "bearer_header_not_checked", bearer: true},
+		{name: "cookie_own_origin_checked"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+			handler := am.APIMiddleware()(func(*fasthttp.RequestCtx) {})
+			ctx := &fasthttp.RequestCtx{}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Request.Reset()
+				ctx.Response.Reset()
+				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				ctx.Request.SetRequestURI("/api/mcp/client")
+				ctx.Request.Header.SetHost(cookieOriginGatewayHost)
+				ctx.Request.Header.Set("Origin", "http://"+cookieOriginGatewayHost)
+				if tc.bearer {
+					ctx.Request.Header.Set("Authorization", "Bearer admin-session")
+				} else {
+					ctx.Request.Header.SetCookie("token", "admin-session")
+				}
+				handler(ctx)
+				if ctx.Response.StatusCode() != fasthttp.StatusOK {
+					b.Fatalf("%s: status %d, body %s", tc.name, ctx.Response.StatusCode(), ctx.Response.Body())
+				}
+			}
+		})
+	}
+}
+
+// TestSetupSessionWebSocket_ViteDevProxyHeaders pins the setup-cookie WebSocket upgrade for the
+// two header shapes a Vite dev proxy can deliver. Browsers send no Sec-Fetch-Site on upgrades, so
+// the upgrade passes only when the proxy keeps the page's Host (changeOrigin: false) and Origin
+// matches it; a proxy that rewrites Host to the gateway's port leaves a foreign-looking Origin
+// and is refused. viteDevProxy.test.ts checks the dev proxy keeps the Host.
+func TestSetupSessionWebSocket_ViteDevProxyHeaders(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, tc := range []struct {
+		name, host string
+		want       bool
+	}{
+		{name: "Host kept as the page's (changeOrigin false)", host: "localhost:3000", want: true},
+		{name: "Host rewritten to the gateway (changeOrigin true)", host: "localhost:8080", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			am := newSetupLockedAuthMiddleware("s3cret", nil)
+			cookie, _, err := am.IssueSetupSession(time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/ws?ticket=0123456789abcdef")
+			ctx.Request.Header.Set("Upgrade", "websocket")
+			ctx.Request.Header.Set("Connection", "Upgrade")
+			ctx.Request.Header.SetHost(tc.host)
+			ctx.Request.Header.Set("Origin", "http://localhost:3000")
+			ctx.Request.Header.SetCookie(SetupSessionCookie, cookie)
+			assertCookieOriginDecision(t, ctx, runOSSAPIChain(am, ctx), tc.want)
+		})
+	}
+}
+
+// ticketUpgradeSessionStore answers GetSession for "ticket-session" only, so a request that
+// reaches the handler on the "admin-session" cookie instead would be visible. The embedded
+// interface makes any other store access fail loudly.
+type ticketUpgradeSessionStore struct {
+	configstore.ConfigStore
+}
+
+// GetSession returns a live session for "ticket-session" and "admin-session", nothing otherwise.
+func (s *ticketUpgradeSessionStore) GetSession(_ context.Context, token string) (*tables.SessionsTable, error) {
+	if token == "ticket-session" || token == "admin-session" {
+		return &tables.SessionsTable{Token: token, ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
+	return nil, nil
+}
+
+// TestAuthMiddleware_WebSocketTicketUpgrade_CrossSiteWithIncidentalCookie pins the dashboard
+// WebSocket's ticket path. A ticket (hex from the in-memory store, base64url.base64url from the
+// signed store a configured encryption key selects) is its own credential: a cross-site Origin
+// and an incidental session cookie do not change the decision, the session the ticket names is
+// the one bound to the request, and a ticket that does not validate answers 401 without falling
+// back to the cookie.
+func TestAuthMiddleware_WebSocketTicketUpgrade_CrossSiteWithIncidentalCookie(t *testing.T) {
+	SetLogger(&mockLogger{})
+	newStore := func(t *testing.T, signed bool) *WSTicketStore {
+		t.Helper()
+		live, err := livestore.New()
+		if err != nil {
+			t.Fatalf("live store: %v", err)
+		}
+		t.Cleanup(live.Close)
+		var store *WSTicketStore
+		if signed {
+			store, err = NewSignedWSTicketStore(live, []byte("0123456789abcdef0123456789abcdef"))
+		} else {
+			store, err = NewWSTicketStore(live)
+		}
+		if err != nil {
+			t.Fatalf("ticket store: %v", err)
+		}
+		return store
+	}
+	for _, tc := range []struct {
+		name        string
+		signed      bool
+		badTicket   bool
+		wantReached bool
+		wantStatus  int
+	}{
+		{name: "in-memory ticket", wantReached: true},
+		{name: "signed ticket", signed: true, wantReached: true},
+		{name: "in-memory ticket that does not validate", badTicket: true, wantStatus: fasthttp.StatusUnauthorized},
+		{name: "signed ticket that does not validate", signed: true, badTicket: true, wantStatus: fasthttp.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tickets := newStore(t, tc.signed)
+			ticket, err := tickets.Issue("ticket-session")
+			if err != nil {
+				t.Fatalf("Issue: %v", err)
+			}
+			if tc.signed != strings.Contains(ticket, ".") {
+				t.Fatalf("ticket %q has the wrong format for signed=%v", ticket, tc.signed)
+			}
+			if tc.badTicket {
+				ticket += "x"
+			}
+			am := &AuthMiddleware{store: &ticketUpgradeSessionStore{}, wsTicketStore: tickets}
+			am.UpdateAuthConfig(&configstore.AuthConfig{
+				AdminUserName: schemas.NewSecretVar("admin"),
+				AdminPassword: schemas.NewSecretVar("hashedpassword"),
+				IsEnabled:     true,
+			})
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/ws?ticket=" + ticket)
+			ctx.Request.Header.SetHost("localhost:8080")
+			ctx.Request.Header.Set("Origin", "https://evil.example")
+			ctx.Request.Header.Set("Upgrade", "websocket")
+			ctx.Request.Header.Set("Connection", "Upgrade")
+			ctx.Request.Header.SetCookie("token", "admin-session")
+			reached := false
+			am.APIMiddleware()(func(*fasthttp.RequestCtx) { reached = true })(ctx)
+			if reached != tc.wantReached {
+				t.Fatalf("handler reached = %v, want %v (status %d, body %s)", reached, tc.wantReached, ctx.Response.StatusCode(), ctx.Response.Body())
+			}
+			if tc.wantReached {
+				if got := ctx.UserValue(schemas.BifrostContextKeySessionToken); got != "ticket-session" {
+					t.Fatalf("session bound to the request = %v, want the ticket's session", got)
+				}
+				return
+			}
+			if ctx.Response.StatusCode() != tc.wantStatus {
+				t.Fatalf("status %d, want %d (body %s)", ctx.Response.StatusCode(), tc.wantStatus, ctx.Response.Body())
 			}
 		})
 	}

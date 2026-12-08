@@ -272,9 +272,25 @@ func (h *SessionHandler) logout(ctx *fasthttp.RequestCtx) {
 	token := string(ctx.Request.Header.Peek("Authorization"))
 	token = strings.TrimPrefix(token, "Bearer ")
 
-	// If no token in header, try to get from cookie
+	// Without a header, the browser's cookies are the credential: the dashboard session (whose
+	// session this ends) and the setup session (which this expires). The browser attaches them
+	// to a request any same-site page makes, so such a logout must come from the dashboard.
+	// With neither cookie there is nothing to end or expire, and the logout is a no-op.
 	if token == "" {
 		token = string(ctx.Request.Header.Cookie("token"))
+		if token == "" && len(ctx.Request.Header.Cookie(SetupSessionCookie)) == 0 {
+			SendJSON(ctx, map[string]any{
+				"message": "Logout successful",
+			})
+			return
+		}
+		var allowedOrigins []string
+		if h.live != nil {
+			allowedOrigins = h.live.Singletons.ClientSettings.Get().AllowedOrigins
+		}
+		if refuseCookieSessionCrossSite(ctx, allowedOrigins) {
+			return
+		}
 	}
 
 	// clear token from cookies

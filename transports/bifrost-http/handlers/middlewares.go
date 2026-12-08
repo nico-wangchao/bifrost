@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	ws "github.com/fasthttp/websocket"
 	"github.com/google/uuid"
@@ -2028,7 +2029,10 @@ func isOwnOrigin(ctx *fasthttp.RequestCtx, origin string) bool {
 	if len(origin) >= 7 && strings.EqualFold(origin[:7], "http://") && lib.RequestIsHTTPS(ctx) {
 		return false
 	}
-	return isSameOrigin(origin, string(ctx.Host()))
+	// isSameOrigin keeps neither string, so the Host bytes are viewed in place: a Host longer
+	// than the 32-byte stack buffer would otherwise allocate on every call.
+	host := ctx.Host()
+	return isSameOrigin(origin, unsafe.String(unsafe.SliceData(host), len(host)))
 }
 
 // splitOriginHostPort splits a host[:port] (an IPv6 host in brackets) into the host and its port,
@@ -2103,6 +2107,85 @@ func refuseCrossOriginOnOpenAPI(ctx *fasthttp.RequestCtx, allowedOrigins []strin
 	}
 	SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Cross-origin requests to the management API from %q are refused while dashboard auth is disabled; enable dashboard authentication, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).", origin))
 	return true
+}
+
+// cookieSessionCrossSiteMessage is the 403 body for a cookie-authenticated request a page on
+// another origin sent. It names the cause and the remedy and never echoes a request header.
+const cookieSessionCrossSiteMessage = "Cross-site request refused: a state-changing request or WebSocket upgrade authenticated by the dashboard session cookie must come from the dashboard's own origin or an origin listed exactly in client_config.allowed_origins; API clients should send an Authorization header instead of the cookie."
+
+// isCookieSessionCrossSite reports whether a request whose only credential is a browser
+// session cookie (the dashboard session or the setup session) was sent by a page on another
+// origin. Browsers attach those cookies to requests any same-site page makes, so the cookie
+// alone does not show the dashboard sent the request. Safe methods (GET, HEAD, OPTIONS,
+// TRACE) that are not WebSocket upgrades change nothing and are never refused; every other
+// request goes through isCrossSiteBrowserWrite.
+func isCookieSessionCrossSite(ctx *fasthttp.RequestCtx, allowedOrigins []string) bool {
+	upgrade := bytes.EqualFold(ctx.Request.Header.Peek("Upgrade"), []byte("websocket"))
+	if !upgrade && (ctx.IsGet() || ctx.IsHead() || ctx.IsOptions() || ctx.IsTrace()) {
+		return false
+	}
+	return isCrossSiteBrowserWrite(ctx, allowedOrigins, upgrade && ctx.IsGet())
+}
+
+// isCrossSiteBrowserWrite reports whether a request that changes state on the strength of a
+// browser cookie came from a page other than the dashboard. A route that writes state on a GET
+// (such as starting an MCP sign-in, which binds the browser) calls it directly. getUpgrade is
+// true only for a GET WebSocket upgrade. The rules, in order:
+//
+//  1. Origin "null" (sandboxed frames, opaque redirects) is refused.
+//  2. Sec-Fetch-Site "same-origin" is allowed, including behind a dev proxy that rewrote Host.
+//  3. Any other Origin is allowed only when it is the gateway's own origin or an exact
+//     allowed_origins entry. The bare "*" and wildcard patterns name no origin, and localhost
+//     gets no blanket trust.
+//  4. No Origin and no Sec-Fetch-Site is a non-browser client and is allowed.
+//  5. No Origin with Sec-Fetch-Site "none" (a user-initiated navigation) is allowed only for a
+//     GET upgrade.
+//  6. No Origin with any other Sec-Fetch-Site value is refused.
+//
+// Time is O(len(allowedOrigins)) string compares plus O(len(Origin)+len(Host)). It allocates
+// nothing for any Origin or Host length: both header values are viewed as strings in place.
+func isCrossSiteBrowserWrite(ctx *fasthttp.RequestCtx, allowedOrigins []string, getUpgrade bool) bool {
+	origin := ctx.Request.Header.Peek("Origin")
+	if string(origin) == "null" {
+		return true
+	}
+	site := ctx.Request.Header.Peek("Sec-Fetch-Site")
+	if string(site) == "same-origin" {
+		return false
+	}
+	if len(origin) > 0 {
+		// The header buffer outlives this call and nothing below keeps the string.
+		originStr := unsafe.String(unsafe.SliceData(origin), len(origin))
+		return !slices.Contains(allowedOrigins, originStr) && !isOwnOrigin(ctx, originStr)
+	}
+	switch string(site) {
+	case "":
+		return false
+	case "none":
+		return !getUpgrade
+	default:
+		return true
+	}
+}
+
+// refuseCookieSessionCrossSite writes a 403 and returns true when isCookieSessionCrossSite
+// refuses the request. Call it only where the session cookie is what granted access, never
+// for a request that carries its own credential (Authorization, a virtual key, the setup
+// token header, a WebSocket ticket).
+func refuseCookieSessionCrossSite(ctx *fasthttp.RequestCtx, allowedOrigins []string) bool {
+	if !isCookieSessionCrossSite(ctx, allowedOrigins) {
+		return false
+	}
+	SendError(ctx, fasthttp.StatusForbidden, cookieSessionCrossSiteMessage)
+	return true
+}
+
+// allowedOriginsSnapshot returns the client_config.allowed_origins the middleware last saw.
+func (m *AuthMiddleware) allowedOriginsSnapshot() []string {
+	if stored := m.allowedOrigins.Load(); stored != nil {
+		return *stored
+	}
+	return nil
 }
 
 // RefuseCrossOriginOnOpenInference applies to inference routes the rule the management API and
@@ -2447,6 +2530,9 @@ func (m *AuthMiddleware) SetupLockMiddleware() schemas.BifrostHTTPMiddleware {
 			// The dashboard holds an HttpOnly setup session cookie instead of the token.
 			// Browsers send it on WebSocket upgrades too, so no ticket is needed.
 			if m.validSetupSession(string(ctx.Request.Header.Cookie(SetupSessionCookie)), time.Now()) {
+				if refuseCookieSessionCrossSite(ctx, m.allowedOriginsSnapshot()) {
+					return
+				}
 				ctx.SetUserValue(schemas.BifrostContextKeySetupTokenAuthenticated, true)
 				next(ctx)
 				return
@@ -2560,6 +2646,9 @@ func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, str
 						// Fallback: cookie-based WS auth
 						cookieToken := string(ctx.Request.Header.Cookie("token"))
 						if cookieToken != "" && validateSession(ctx, m.store, cookieToken) {
+							if refuseCookieSessionCrossSite(ctx, m.allowedOriginsSnapshot()) {
+								return
+							}
 							ctx.SetUserValue(schemas.BifrostContextKeySessionToken, cookieToken)
 							next(ctx)
 							return
@@ -2572,6 +2661,9 @@ func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, str
 				// This supports the dashboard which relies on cookies instead of localStorage tokens.
 				cookieToken := string(ctx.Request.Header.Cookie("token"))
 				if cookieToken != "" && validateSession(ctx, m.store, cookieToken) {
+					if refuseCookieSessionCrossSite(ctx, m.allowedOriginsSnapshot()) {
+						return
+					}
 					ctx.SetUserValue(schemas.BifrostContextKeySessionToken, cookieToken)
 					ctx.SetUserValue(schemas.IsLocalAdminContextKey, true)
 					next(ctx)

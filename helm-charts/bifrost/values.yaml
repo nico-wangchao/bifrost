@@ -1348,6 +1348,10 @@ bifrost:
       #   # list replaces the stored one, so grants made in the dashboard need to be listed here too.
       #   relay_grants:
       #     - relay_name: "tavily"
+    # routingRules and complexityAnalyzerConfig (DEPRECATED, ignored): routing rules and the Complexity
+    # Router became model routers (bifrost.modelRouters). Both still render into config.json, where the
+    # gateway logs a warning and drops them. Move them with:
+    #   npx @maximhq/bifrost-migration-cli routers --values <values file> --config-db <database>
     modelConfigs: []
       # - id: "model-config-1"
       #   model_name: "gpt-4o"       # model name, or "*" for all models
